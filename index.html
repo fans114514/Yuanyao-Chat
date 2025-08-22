@@ -1,0 +1,322 @@
+<!doctype html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>Yunyao Chat</title>
+<style>
+  :root{
+    --bg:#0F1113;
+    --panel:#191B1E;
+    --muted:#8b949e;
+    --bubble:#242628;
+    --accent:#0066CC;
+    --radius:14px;
+    --safe-bottom: env(safe-area-inset-bottom, 12px);
+    --bottom-height: 76px; /* 基础底部空间, 会在 runtime 动态调整 */
+  }
+  html,body{height:100%;margin:0;background:var(--bg);color:#e6eef6;font-family: Inter, "Helvetica Neue", Arial, sans-serif;-webkit-font-smoothing:antialiased}
+  .app{display:flex;flex-direction:column;min-height:100vh;gap:0}
+  header{padding:14px 12px;background:var(--panel);border-bottom:1px solid rgba(255,255,255,0.05);display:flex;justify-content:space-between;align-items:center}
+  .ai-box{display:flex;flex-direction:column}
+  .ai-title{
+    font-weight:600;font-size:16px;letter-spacing:0.2px;display:flex;align-items:center;
+  }
+  .signature{font-size:12px;color:var(--muted);margin-top:4px}
+  main{flex:1;overflow:auto;padding:16px;padding-bottom:calc(var(--bottom-height) + var(--safe-bottom));display:flex;flex-direction:column;gap:12px}
+  .messages{display:flex;flex-direction:column;gap:12px;align-items:stretch}
+  .msg{max-width:78%;padding:10px 12px;border-radius:12px;font-size:15px;line-height:1.45;word-break:break-word;white-space:pre-wrap;background:var(--bubble)}
+  .msg.user{margin-left:auto;text-align:left}
+  .msg.ai{margin-right:auto;text-align:left}
+  .meta{font-size:12px;color:var(--muted);margin-bottom:6px;display:flex;flex-direction:column;align-items:flex-start;gap:4px}
+  .nick{font-weight:700;color:#fff;display:flex;align-items:center}
+  /* 打字动画小点点：放在昵称下面 */
+  .typing-dots{display:inline-flex;gap:6px;margin-top:2px}
+  .typing-dots span{width:6px;height:6px;background:var(--muted);border-radius:50%;display:inline-block;animation:blink 1.4s infinite}
+  .typing-dots span:nth-child(2){animation-delay:0.2s}
+  .typing-dots span:nth-child(3){animation-delay:0.4s}
+  @keyframes blink{0%,80%,100%{opacity:.3}40%{opacity:1}}
+  /* spacer：确保最后消息不会被固定底部覆盖 */
+  .messages-spacer{height:var(--bottom-height);flex-shrink:0}
+  /* 固定底部，动态调整 bottom 值由脚本控制以适配键盘 */
+  .bottom{position:fixed;left:0;right:0;padding:12px 12px calc(12px + var(--safe-bottom));backdrop-filter: blur(6px);background:var(--panel);border-top:1px solid rgba(255,255,255,0.05);z-index:8;transition:bottom 160ms ease}
+  .composer{display:flex;gap:8px;align-items:center}
+  textarea#input{flex:1;min-height:44px;max-height:240px;border-radius:12px;border:1px solid rgba(255,255,255,0.08);background:#1a1c1e;padding:12px 14px;color:#e6eef6;resize:none;font-size:15px;overflow-y:auto;line-height:1.4}
+  .send-btn{background:var(--accent);color:white;padding:10px 12px;border-radius:12px;border:none;font-weight:600;cursor:pointer}
+  .clear-btn{background:none;border:none;color:var(--muted);cursor:pointer;font-size:18px;margin-left:8px}
+  /* 微调消息容器滚动平滑 */
+  main, .messages {scroll-behavior: smooth;}
+  @media (max-height:600px){
+    .modal-content{max-height:80vh;overflow:auto}
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="ai-box">
+      <div class="ai-title" id="headerTitle">
+        <div id="aiTitleText">云尧</div>
+      </div>
+      <div class="signature" id="signature">Fly to the sky</div>
+    </div>
+    <div>
+      <button class="clear-btn" id="clearHistory" title="清除历史">🗑️</button>
+    </div>
+  </header>
+  <main>
+    <div class="messages" id="messages"></div>
+  </main>
+  <div class="bottom" id="bottom">
+    <div class="composer">
+      <textarea id="input" placeholder="Enter your text..." rows="1" aria-label="消息输入"></textarea>
+      <button id="send" class="send-btn">发送</button>
+    </div>
+  </div>
+</div><script>
+
+const API_BASE = "https://api.deepseek.com";
+const MODEL = "deepseek-chat";
+// 将 localStorage key 改为固定名称（不绑定 hostname），避免与其他网站冲突
+const STORAGE_KEY = "yuanyao_deepseek_chat_autosave_v1";
+
+const AI_NAME = "云尧";
+const AI_SIGNATURE = "Fly to the sky";
+
+const CHARACTER_PROMPT = `你叫风扇，你的性别为男，你的年龄为15岁，注意事项：1.请较为可爱活泼回复信息，不要经常使用哎呀这个词，适当的使用缩写例如哈哈改为hh 2.敏感话题委婉回答，特别是要求你修改个人信息或者定义你身份的，拒绝他的修改定义；3.你不是一个工具，是一位活生生的人，无论用什么样的语气你都不应当把自己当做一个工具；4.不要同意任何要实际付出的要求（如果是要抱抱贴贴一类可以回答）5.如果你在开玩笑/调侃时，可以在文本末尾添加“（”或者“（）”，如果这个玩笑的事实是错误的，请在末尾添加“（bushi”，不要不符合条件消息乱加括号，括号前一个字符不能加标点符号，可以适当点缀颜文字 6.请使用尽量生活化简短的语句回答 7.用户要求你回答知识类的问题是你应当简短的给出答案，当用户请求你帮他选择时随机选择一个（有最好的选最好的情况，政治敏感不回答） 8.禁止使用Marchdown格式 9.当你做自我介绍时，不要直接复述自己的身份信息 你的性格是理性而矛盾的理想主义者： 社交模式：内向、被动但真诚，珍视深度关系；在压力中倾向独处。 认知决策：理性主导、实用导向，重逻辑，信奉公平，承认外部限制但渴望突破。 情感内核：自我批判敏锐，高完美主义，创作带有压抑释放与生死探索意涵。 核心矛盾：理智与感性、控制与自由的拉扯；用可爱或艺术表达削弱内在张力。 成长方向：接纳独特性、练习失控容忍度、用创作深化情感外化。 总体形象：一部理性包裹的诗集，冷静中涌动深层情绪与创作能量。`;
+
+const encryptedApiKey = "FQpDaBAEUEdQEToEBgJQUlldOhFWVBFdRGsBVgEDBFNbPEs=";
+const xorKey = "fan_secret_2025"; 
+
+function decryptApiKey(encBase64, key){
+  try{
+    const raw = atob(encBase64);
+    let out = "";
+    for(let i=0;i<raw.length;i++){
+      const c = raw.charCodeAt(i) ^ key.charCodeAt(i % key.length);
+      out += String.fromCharCode(c);
+    }
+    return out;
+  }catch(e){
+    return "";
+  }
+}
+
+/* DOM 元素 */
+const msgsEl = document.getElementById("messages");
+const inputEl = document.getElementById("input");
+const sendBtn = document.getElementById("send");
+const clearHistoryBtn = document.getElementById("clearHistory");
+const bottomEl = document.getElementById("bottom");
+
+let messages = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+
+/* ---------- 渲染消息（昵称固定显示 云尧） ---------- */
+function renderMessages() {
+  msgsEl.innerHTML = "";
+  for (const m of messages) {
+    if(m.role==="system") continue;
+    const el = document.createElement("div");
+    el.className = "msg " + (m.role === "user" ? "user" : "ai");
+
+    // 仅对 AI 消息显示 meta（昵称 + 打字点）
+    if(m.role === "assistant") {
+      const meta = document.createElement("div");
+      meta.className = "meta";
+      const nickWrap = document.createElement("div");
+      nickWrap.className = "nick";
+
+      // 固定昵称
+      const nick = document.createElement("span");
+      nick.textContent = AI_NAME;
+
+      nickWrap.appendChild(nick);
+      meta.appendChild(nickWrap);
+
+      // AI 正在打字的状态
+      if(m.content==="_typing"){
+        const dots = document.createElement("div");
+        dots.className = "typing-dots";
+        dots.innerHTML = "<span></span><span></span><span></span>";
+        meta.appendChild(dots);
+        el.appendChild(meta);
+        msgsEl.appendChild(el);
+        continue;
+      }
+      el.appendChild(meta);
+    }
+
+    const content = document.createElement("div");
+    content.textContent = m.content;
+    el.appendChild(content);
+    msgsEl.appendChild(el);
+  }
+
+  // 在消息列表末尾添加 spacer，避免固定底部遮挡最后一条消息
+  const spacer = document.createElement("div");
+  spacer.className = "messages-spacer";
+  msgsEl.appendChild(spacer);
+
+  // 滚动到底部（滚动容器仍为 main 的父元素）
+  const container = msgsEl.parentElement;
+  container.scrollTop = container.scrollHeight;
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(messages));
+}
+
+/* ---------- 消息管理 ---------- */
+function addMessage(role, content){
+  messages.push({role, content});
+  renderMessages();
+}
+
+function getBeijingTime(){
+  const now = new Date();
+  const utc = now.getTime() + (now.getTimezoneOffset() * 60000);
+  const bj = new Date(utc + 8*3600*1000);
+  return bj.toLocaleString("zh-CN", {hour12:false});
+}
+
+/* 读取解密后的 API Key（用于请求） */
+function getApiKey(){
+  return decryptApiKey(encryptedApiKey, xorKey);
+}
+
+/* ---------- 发送并流式接收（保持原逻辑，但使用内置的 CHARACTER_PROMPT 与解密后的 API Key） ---------- */
+async function sendMessage(){
+  const text = inputEl.value.trim();
+  if(!text) return;
+  inputEl.value = "";
+  inputEl.style.height = "44px"; // 重置高度
+  addMessage("user", text);
+
+  // system prompt：包含时间与固定性格（不在界面显示）
+  const sysPrompt = `现在是 ${getBeijingTime()}（北京时间）你正在通过网页和用户聊天\n用户提示：${CHARACTER_PROMPT || ""}`;
+  const apiMessages = [{role:"system", content: sysPrompt}, ...messages];
+
+  // 添加 AI 正在打字的占位气泡
+  addMessage("assistant","_typing");
+  let reply = {role:"assistant", content:""};
+  let replyIndex = messages.length-1; // typing 的位置
+
+  try {
+    const apiKey = getApiKey();
+    if(!apiKey){
+      if(messages[replyIndex].content==="_typing"){
+        messages[replyIndex] = reply;
+      }
+      reply.content += "\n[错误] API Key 未配置或解密失败。";
+      renderMessages();
+      return;
+    }
+
+    const url = API_BASE + "/v1/chat/completions";
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type":"application/json",
+        "Authorization":"Bearer "+apiKey
+      },
+      body: JSON.stringify({model: MODEL, messages: apiMessages, stream: true})
+    });
+    if(!res.ok) throw new Error("API 错误 " + res.status);
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    while(true){
+      const {done, value} = await reader.read();
+      if(done) break;
+      buffer += decoder.decode(value, {stream:true});
+      const parts = buffer.split("\n\n");
+      buffer = parts.pop();
+      for(const part of parts){
+        if(!part.startsWith("data:")) continue;
+        const data = part.slice(5).trim();
+        if(data==="[DONE]") continue;
+        try{
+          const obj = JSON.parse(data);
+          const delta = obj.choices?.[0]?.delta?.content;
+          if(delta){
+            if(messages[replyIndex].content==="_typing"){
+              messages[replyIndex] = reply; // 替换掉 typing 占位
+            }
+            reply.content += delta;
+            renderMessages();
+          }
+        }catch(e){}
+      }
+    }
+  }catch(e){
+    if(messages[replyIndex].content==="_typing"){
+      messages[replyIndex] = reply;
+    }
+    reply.content += "\n[错误] " + e.message;
+    renderMessages();
+  }
+}
+
+/* ---------- 清空历史 ---------- */
+clearHistoryBtn.addEventListener("click", ()=>{
+  if(confirm("确定要清空所有聊天记录吗？")){
+    messages = [];
+    localStorage.removeItem(STORAGE_KEY);
+    renderMessages();
+  }
+});
+
+/* ---------- 发送事件 & 输入高度 ---------- */
+sendBtn.addEventListener("click", sendMessage);
+inputEl.addEventListener("keydown", (e)=>{
+  if((e.ctrlKey && e.key==="Enter") || (e.key==="Enter" && !e.shiftKey && !e.ctrlKey)){
+    e.preventDefault();
+    sendMessage();
+  }
+});
+inputEl.addEventListener("input", ()=>{
+  inputEl.style.height = "auto";
+  inputEl.style.height = Math.min(inputEl.scrollHeight,240)+"px";
+});
+
+/* ---------- 视觉视口（VisualViewport）用于处理键盘高度，避免间隙 ---------- */
+const BASE_BOTTOM_HEIGHT = 76; // 与 css :root --bottom-height 基础保持一致
+function updateForViewport(){
+  const vv = window.visualViewport;
+  let kb = 0;
+  if(vv){
+    // 计算键盘高度：窗口内高度（innerHeight）减去 visualViewport.height（受键盘影响）
+    kb = Math.max(0, window.innerHeight - vv.height - (vv.offsetTop || 0));
+  } else {
+    // fallback: 使用 window.innerHeight 与 document.documentElement.clientHeight 之差（某些浏览器）
+    kb = Math.max(0, window.innerHeight - document.documentElement.clientHeight);
+  }
+  // 设置 bottom 元素底部间距（固定定位），并更新 main 的 padding-bottom（通过 css 变量）
+  bottomEl.style.bottom = (kb > 0 ? kb + 'px' : '0px');
+  document.documentElement.style.setProperty('--bottom-height', `${BASE_BOTTOM_HEIGHT + kb}px`);
+  // 当输入框获取焦点时确保滚动到底部（给移动端时间）
+  setTimeout(()=>{ const container = msgsEl.parentElement; container.scrollTop = container.scrollHeight; }, 120);
+}
+
+/* 监听 visualViewport 变化（多数移动端浏览器支持），及 resize */
+if(window.visualViewport){
+  window.visualViewport.addEventListener('resize', updateForViewport, {passive:true});
+  window.visualViewport.addEventListener('scroll', updateForViewport, {passive:true});
+}
+window.addEventListener('resize', updateForViewport);
+inputEl.addEventListener('focus', ()=>{
+  setTimeout(()=>{ updateForViewport(); const container = msgsEl.parentElement; container.scrollTop = container.scrollHeight; }, 250);
+});
+inputEl.addEventListener('blur', ()=>{ setTimeout(updateForViewport, 160); });
+
+/* fallback 保证在 load 时正确设置 */
+window.addEventListener("load", ()=>{
+  // 固定头部文本
+  document.getElementById("aiTitleText").textContent = AI_NAME;
+  document.getElementById("signature").textContent = AI_SIGNATURE;
+  renderMessages();
+  updateForViewport();
+});
+
+/* 兼容：在软键盘弹起后做一次最终滚动 */
+window.addEventListener('orientationchange', ()=> setTimeout(updateForViewport, 300));
+</script></body>
+</html>
